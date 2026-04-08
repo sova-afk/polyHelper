@@ -7,7 +7,7 @@ import threading
 import tkinter as tk
 import webbrowser
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from tkinter import ttk
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -379,10 +379,9 @@ def estimate_yes_probability_from_forecast(
     return max(0.0, min(1.0, high - low))
 
 
-def ai_recommendation_from_options(
-    options: List[Dict[str, Any]], forecast_max_c: float, country: str
-) -> Tuple[str, str]:
+def ai_recommendation_from_options(options: List[Dict[str, Any]], forecast_max_c: float, country: str) -> Dict[str, Any]:
     best = None
+    ladder_lines: List[str] = []
     for option in options:
         threshold_c = option.get("threshold_c")
         direction = option.get("direction")
@@ -401,19 +400,42 @@ def ai_recommendation_from_options(
             "fair_yes": fair_yes,
             "weighted_edge": weighted_edge,
             "abs_weighted_edge": abs(weighted_edge),
+            "market_slug": option.get("market_slug"),
         }
+        ladder_lines.append(
+            f"{format_temp_for_country(float(threshold_c), country)} {direction} | "
+            f"market YES {float(market_yes)*100:.0f}% | fair YES {fair_yes*100:.0f}% | edge {(edge_yes*100):+.1f}pp"
+        )
         if best is None or candidate["abs_weighted_edge"] > best["abs_weighted_edge"]:
             best = candidate
 
     if best is None:
-        return "Bet -", "Insufficient market odds data"
+        return {
+            "bet_label": "Bet -",
+            "ai_text": "Insufficient market odds data",
+            "side": None,
+            "market_slug": None,
+            "entry_side_price": None,
+            "edge_pp": 0.0,
+            "confidence": 0.0,
+            "ladder_text": "No ladder data",
+        }
 
     side = "YES" if best["weighted_edge"] >= 0 else "NO"
     chance = best["fair_yes"] if side == "YES" else (1.0 - best["fair_yes"])
     market_side_prob = best["market_yes"] if side == "YES" else (1.0 - best["market_yes"])
     bet_temp = f"Bet {format_temp_for_country(best['threshold_c'], country)}"
     explain = f"{side} {chance*100:.0f}% weather vs {market_side_prob*100:.0f}% market"
-    return bet_temp, explain
+    return {
+        "bet_label": bet_temp,
+        "ai_text": explain,
+        "side": side,
+        "market_slug": best.get("market_slug"),
+        "entry_side_price": market_side_prob,
+        "edge_pp": best["weighted_edge"] * 100.0,
+        "confidence": chance * 100.0,
+        "ladder_text": "\n".join(ladder_lines[:12]),
+    }
 
 
 def build_rows(markets: List[Dict[str, Any]], progress: Optional[Callable[[str], None]] = None) -> List[Dict[str, str]]:
@@ -476,6 +498,7 @@ def build_rows(markets: List[Dict[str, Any]], progress: Optional[Callable[[str],
                 "direction": condition.direction,
                 "yes_prob": extract_yes_probability(market),
                 "volume": market_volume(market),
+                "market_slug": market.get("slug"),
             }
         )
         entry["volume"] += market_volume(market)
@@ -485,19 +508,32 @@ def build_rows(markets: List[Dict[str, Any]], progress: Optional[Callable[[str],
         forecast_c = float(entry["forecast_c"])
         if not thresholds:
             continue
-        bet_label, ai_text = ai_recommendation_from_options(entry["options"], forecast_c, entry["country"])
+        rec = ai_recommendation_from_options(entry["options"], forecast_c, entry["country"])
 
         rows.append(
             {
                 "Country": entry["country"],
                 "Location": entry["location"],
                 "Date": entry["date"],
-                "Bet": bet_label,
-                "AI Recommendation": ai_text,
+                "Bet": rec["bet_label"],
+                "AI Recommendation": rec["ai_text"],
                 "Forecast Max": format_temp_for_country(forecast_c, entry["country"]),
                 "Vol": f"{entry['volume']:.0f}",
                 "Link": "View here",
                 "Polymarket URL": entry["url"],
+                "_selected_market_slug": rec.get("market_slug"),
+                "_selected_side": rec.get("side"),
+                "_selected_entry_side_price": rec.get("entry_side_price"),
+                "_edge_pp": rec.get("edge_pp", 0.0),
+                "_confidence": rec.get("confidence", 0.0),
+                "_volume_num": float(entry["volume"]),
+                "_country": entry["country"],
+                "_explain": (
+                    f"Forecast max: {format_temp_for_country(forecast_c, entry['country'])}\n"
+                    f"Selected: {rec['bet_label']} | {rec['ai_text']}\n"
+                    f"Edge: {rec.get('edge_pp', 0.0):+.2f}pp | Confidence: {rec.get('confidence', 0.0):.1f}%\n\n"
+                    f"Market ladder:\n{rec.get('ladder_text', '-')}"
+                ),
                 "_country_sort": entry["country"].lower(),
                 "_location_sort": entry["location"].lower(),
                 "_date_sort": entry["date"],
@@ -522,14 +558,29 @@ class ArbitratorApp:
         self.root.geometry("1170x740")
         self.root.minsize(980, 620)
         settings = self._load_settings()
+        self._loaded_settings = settings
         self.theme_mode = settings.get("theme_mode", "light")
         if self.theme_mode not in ("light", "dark"):
             self.theme_mode = "light"
         self.compact_rows = bool(settings.get("compact_rows", False))
         self.open_link_single_click = bool(settings.get("open_link_single_click", False))
         self.show_detailed_status = bool(settings.get("show_detailed_status", True))
+        self.auto_refresh_enabled = bool(settings.get("auto_refresh_enabled", False))
+        self.auto_refresh_minutes = int(settings.get("auto_refresh_minutes", 5))
+        self.min_volume_filter = float(settings.get("min_volume_filter", 0.0))
+        self.min_edge_filter = float(settings.get("min_edge_filter", 0.0))
+        self.only_strong_signals = bool(settings.get("only_strong_signals", False))
+        self.country_filter = str(settings.get("country_filter", "All"))
+        self.sort_by = str(settings.get("sort_by", "Edge"))
+        self.max_daily_loss = float(settings.get("max_daily_loss", 50.0))
+        self.max_open_per_location = int(settings.get("max_open_per_location", 1))
+        self.skip_low_liquidity = bool(settings.get("skip_low_liquidity", True))
+        self.min_liquidity_for_order = float(settings.get("min_liquidity_for_order", 1000.0))
         self.colors = self._get_theme_colors(self.theme_mode)
         self.root.configure(bg=self.colors["app_bg"])
+        self.api_last_ok: Optional[datetime] = None
+        self.weather_last_ok: Optional[datetime] = None
+        self.auto_refresh_job: Optional[str] = None
 
         style = ttk.Style(self.root)
         if "alt" in style.theme_names():
@@ -565,7 +616,14 @@ class ArbitratorApp:
         )
         self.settings_btn.pack(side="right")
 
-        control_card = ttk.Frame(shell, style="Card.TFrame", padding=12)
+        notebook = ttk.Notebook(shell)
+        notebook.pack(fill="both", expand=True)
+        recommendations_tab = ttk.Frame(notebook, style="App.TFrame")
+        paper_tab = ttk.Frame(notebook, style="App.TFrame")
+        notebook.add(recommendations_tab, text="Recommendations")
+        notebook.add(paper_tab, text="Paper Trading")
+
+        control_card = ttk.Frame(recommendations_tab, style="Card.TFrame", padding=12)
         control_card.pack(fill="x")
 
         self.date_var = tk.StringVar(value=datetime.now(UTC).date().isoformat())
@@ -573,6 +631,21 @@ class ArbitratorApp:
         ttk.Label(control_card, text="Date", style="Sub.TLabel").pack(side="left")
         self.date_entry = ttk.Entry(control_card, textvariable=self.date_var, width=14)
         self.date_entry.pack(side="left", padx=(8, 8))
+        ttk.Label(control_card, text="Min Vol", style="Sub.TLabel").pack(side="left", padx=(8, 4))
+        self.min_vol_var = tk.StringVar(value=str(self.min_volume_filter))
+        ttk.Entry(control_card, textvariable=self.min_vol_var, width=8).pack(side="left", padx=(0, 8))
+        ttk.Label(control_card, text="Min Edge", style="Sub.TLabel").pack(side="left", padx=(0, 4))
+        self.min_edge_var = tk.StringVar(value=str(self.min_edge_filter))
+        ttk.Entry(control_card, textvariable=self.min_edge_var, width=7).pack(side="left", padx=(0, 8))
+        self.strong_only_var = tk.BooleanVar(value=self.only_strong_signals)
+        ttk.Checkbutton(control_card, text="Strong only", variable=self.strong_only_var).pack(side="left", padx=(0, 8))
+        ttk.Label(control_card, text="Sort", style="Sub.TLabel").pack(side="left", padx=(0, 4))
+        self.sort_by_var = tk.StringVar(value=self.sort_by)
+        ttk.Combobox(control_card, textvariable=self.sort_by_var, values=["Edge", "Volume", "Location"], state="readonly", width=9).pack(side="left")
+        ttk.Label(control_card, text="Country", style="Sub.TLabel").pack(side="left", padx=(8, 4))
+        self.country_filter_var = tk.StringVar(value=self.country_filter)
+        self.country_filter_combo = ttk.Combobox(control_card, textvariable=self.country_filter_var, values=["All"], state="readonly", width=12)
+        self.country_filter_combo.pack(side="left")
 
         self.status_var = tk.StringVar(value="Ready")
         self.status_label = ttk.Label(control_card, textvariable=self.status_var, style="Status.TLabel")
@@ -582,12 +655,12 @@ class ArbitratorApp:
         self.date_entry.bind("<FocusOut>", self._on_date_focus_out)
         self.root.bind("<Return>", lambda _event: self.refresh_data())
 
-        self.progress = ttk.Progressbar(shell, mode="indeterminate")
+        self.progress = ttk.Progressbar(recommendations_tab, mode="determinate", maximum=100, value=0)
         self.progress.pack(fill="x", pady=(8, 10))
         self.progress.stop()
         self.progress.pack_forget()
 
-        table_card = ttk.Frame(shell, style="Card.TFrame", padding=10)
+        table_card = ttk.Frame(recommendations_tab, style="Card.TFrame", padding=10)
         table_card.pack(fill="both", expand=True)
 
         columns = ("Location", "Date", "Bet", "AI Recommendation", "Forecast Max", "Link")
@@ -618,16 +691,31 @@ class ArbitratorApp:
         self._row_urls: Dict[str, str] = {}
         self._row_base_tags: Dict[str, Tuple[str, ...]] = {}
         self._hover_item_id: Optional[str] = None
+        self.displayed_rows: List[Dict[str, Any]] = []
 
         self.table.configure(yscrollcommand=lambda *_: None)
         self.table.pack(side="left", fill="both", expand=True)
 
         # Keep scrolling behavior without showing a visible scrollbar.
         self.table.bind("<MouseWheel>", self._on_mousewheel)
+        self.table.bind("<<TreeviewSelect>>", self._on_recommendation_select)
 
+        explain_card = ttk.Frame(recommendations_tab, style="Card.TFrame", padding=8)
+        explain_card.pack(fill="x", pady=(8, 0))
+        ttk.Label(explain_card, text="Explainability", style="Sub.TLabel").pack(anchor="w")
+        self.explain_text = tk.Text(explain_card, height=7, wrap="word")
+        self.explain_text.pack(fill="x")
+        self.explain_text.insert("1.0", "Select a recommendation row to see why it was chosen.")
+        self.explain_text.configure(state="disabled")
+
+        backtest_tab = ttk.Frame(notebook, style="App.TFrame")
+        notebook.add(backtest_tab, text="Backtesting")
+        self._build_paper_trading_tab(paper_tab)
+        self._build_backtesting_tab(backtest_tab)
         self._apply_theme()
         self._apply_preferences()
         self.status_var.set("Type a date and press Enter. Double-click 'View here' to open Polymarket.")
+        self._schedule_auto_refresh()
 
     def refresh_data(self) -> None:
         if self.date_var.get().strip() == self.date_placeholder:
@@ -635,24 +723,38 @@ class ArbitratorApp:
             return
         try:
             chosen_date = datetime.strptime(self.date_var.get().strip(), "%Y-%m-%d").date()
+            self.min_volume_filter = float(self.min_vol_var.get().strip() or "0")
+            self.min_edge_filter = float(self.min_edge_var.get().strip() or "0")
+            self.only_strong_signals = bool(self.strong_only_var.get())
+            self.sort_by = self.sort_by_var.get() or "Edge"
+            self.country_filter = self.country_filter_var.get() or "All"
         except ValueError:
             self.status_var.set("Invalid date format. Use YYYY-MM-DD.")
             return
 
-        self.status_var.set(f"Loading markets and weather data for {chosen_date.isoformat()}...")
+        self._set_progress(0, f"Loading markets and weather data for {chosen_date.isoformat()}... (0%)")
         self.progress.pack(fill="x", padx=12, pady=(0, 8))
-        self.progress.start(12)
         threading.Thread(target=self._load_data_worker, args=(chosen_date,), daemon=True).start()
 
     def _load_data_worker(self, chosen_date: date) -> None:
+        progress_pct = 5
+
         def progress(msg: str) -> None:
+            nonlocal progress_pct
+            progress_pct = min(85, progress_pct + 1)
             if self.show_detailed_status:
-                self.root.after(0, self.status_var.set, msg)
+                self.root.after(0, self._set_progress, progress_pct, f"{msg} ({progress_pct}%)")
 
         try:
+            self.root.after(0, self._set_progress, 10, "Fetching temperature markets... (10%)")
             markets = fetch_temperature_markets_for_date(chosen_date, top_events=None, progress=progress)
+            self.root.after(0, self._set_progress, 60, "Building recommendations... (60%)")
             rows = build_rows(markets, progress=progress)
-            progress("Finished building recommendations.")
+            self.api_last_ok = datetime.now(UTC)
+            self.weather_last_ok = datetime.now(UTC)
+            self.last_loaded_markets = markets
+            self.last_loaded_rows = rows
+            self.root.after(0, self._set_progress, 95, "Finalizing results... (95%)")
             self.root.after(0, self._render_rows, rows, "")
         except Exception as exc:
             self.root.after(0, self._render_rows, [], str(exc))
@@ -669,15 +771,52 @@ class ArbitratorApp:
         elif not rows:
             self.status_var.set("No temperature markets found for that date.")
         else:
+            rows = self._apply_recommendation_filters(rows)
+            self.displayed_rows = rows
             for idx, row in enumerate(rows):
                 tag = "even" if idx % 2 == 0 else "odd"
                 item_id = self.table.insert("", "end", values=tuple(row[col] for col in self.table["columns"]), tags=(tag,))
                 self._row_urls[item_id] = row.get("Polymarket URL", "")
                 self._row_base_tags[item_id] = (tag,)
-            self.status_var.set(f"Loaded {len(rows)} place/day recommendations.")
+            self.status_var.set(f"Loaded {len(rows)} place/day recommendations. {self._data_quality_text()}")
+            countries = sorted({str(r.get("_country", "")) for r in self.last_loaded_rows if r.get("_country")})
+            self.country_filter_combo.configure(values=["All"] + countries)
 
-        self.progress.stop()
+        self._set_progress(100, self.status_var.get() + " (100%)")
         self.progress.pack_forget()
+
+    def _apply_recommendation_filters(self, rows: List[Dict[str, str]]) -> List[Dict[str, str]]:
+        out = []
+        for r in rows:
+            vol = float(r.get("_volume_num", 0.0))
+            edge = abs(float(r.get("_edge_pp", 0.0)))
+            conf = float(r.get("_confidence", 0.0))
+            if vol < self.min_volume_filter:
+                continue
+            if edge < self.min_edge_filter:
+                continue
+            if self.only_strong_signals and conf < 60:
+                continue
+            if self.country_filter != "All" and str(r.get("_country", "")) != self.country_filter:
+                continue
+            out.append(r)
+        if self.sort_by == "Volume":
+            out.sort(key=lambda x: float(x.get("_volume_num", 0.0)), reverse=True)
+        elif self.sort_by == "Location":
+            out.sort(key=lambda x: (str(x.get("Location", "")), str(x.get("Date", ""))))
+        else:
+            out.sort(key=lambda x: abs(float(x.get("_edge_pp", 0.0))), reverse=True)
+        return out
+
+    def _data_quality_text(self) -> str:
+        now = datetime.now(UTC)
+        if not self.api_last_ok or not self.weather_last_ok:
+            return "API status: unknown."
+        api_age = int((now - self.api_last_ok).total_seconds())
+        wx_age = int((now - self.weather_last_ok).total_seconds())
+        api_flag = "STALE" if api_age > 600 else "OK"
+        wx_flag = "STALE" if wx_age > 600 else "OK"
+        return f"API {api_flag} ({api_age}s), Weather {wx_flag} ({wx_age}s)."
 
     def _open_selected_link(self, _event: tk.Event) -> None:
         selected = self.table.selection()
@@ -695,6 +834,532 @@ class ArbitratorApp:
         if isinstance(url, str) and url.startswith("http"):
             webbrowser.open(url)
             self.status_var.set(f"Opened: {url}")
+
+    def _build_paper_trading_tab(self, paper_tab: ttk.Frame) -> None:
+        loaded_orders = self._loaded_settings.get("paper_orders", []) if isinstance(self._loaded_settings, dict) else []
+        self.paper_orders: List[Dict[str, Any]] = loaded_orders if isinstance(loaded_orders, list) else []
+        self.last_loaded_rows: List[Dict[str, str]] = []
+        self.last_loaded_markets: List[Dict[str, Any]] = []
+
+        actions = ttk.Frame(paper_tab, style="Card.TFrame", padding=10)
+        actions.pack(fill="x", pady=(0, 8))
+        self.paper_stake_var = tk.StringVar(value=str(self._loaded_settings.get("paper_default_stake", 10)))
+        ttk.Label(actions, text="Stake $", style="Status.TLabel").pack(side="left")
+        self.paper_stake_entry = ttk.Entry(actions, textvariable=self.paper_stake_var, width=8)
+        self.paper_stake_entry.pack(side="left", padx=(6, 8))
+        ttk.Button(actions, text="Create Simulated Orders", command=self._create_simulated_orders).pack(side="left")
+        ttk.Button(actions, text="Refresh PnL", command=self._refresh_paper_pnl).pack(side="left", padx=(8, 0))
+        ttk.Button(actions, text="Close Selected", command=self._close_selected_paper_order).pack(side="left", padx=(8, 0))
+        ttk.Label(actions, text="Partial %", style="Status.TLabel").pack(side="left", padx=(8, 4))
+        self.partial_close_var = tk.StringVar(value="50")
+        ttk.Entry(actions, textvariable=self.partial_close_var, width=5).pack(side="left")
+        ttk.Button(actions, text="Partial Close", command=self._partial_close_selected_order).pack(side="left", padx=(6, 0))
+        ttk.Button(actions, text="Delete Selected", command=self._delete_selected_paper_order).pack(side="left", padx=(8, 0))
+        ttk.Button(actions, text="Close Winners", command=self._close_winning_orders).pack(side="left", padx=(8, 0))
+        ttk.Button(actions, text="Close Losers", command=self._close_losing_orders).pack(side="left", padx=(8, 0))
+        ttk.Button(actions, text="Clear Orders", command=self._clear_paper_orders).pack(side="left", padx=(8, 0))
+
+        self.paper_status_var = tk.StringVar(value="No paper trades yet.")
+        ttk.Label(actions, textvariable=self.paper_status_var, style="Status.TLabel").pack(side="left", padx=(14, 0))
+
+        summary = ttk.Frame(paper_tab, style="Card.TFrame", padding=10)
+        summary.pack(fill="x", pady=(0, 8))
+        self.paper_summary_var = tk.StringVar(value="Orders: 0 | Stake: $0.00 | Value: $0.00 | Unrealized PnL: $0.00 | Realized PnL: $0.00")
+        ttk.Label(summary, textvariable=self.paper_summary_var, style="Status.TLabel").pack(anchor="w")
+        self.paper_breakdown_var = tk.StringVar(value="Best: - | Worst: - | Top country: -")
+        ttk.Label(summary, textvariable=self.paper_breakdown_var, style="Status.TLabel").pack(anchor="w", pady=(4, 0))
+
+        paper_table_card = ttk.Frame(paper_tab, style="Card.TFrame", padding=10)
+        paper_table_card.pack(fill="both", expand=True)
+        cols = ("Location", "Date", "Bet", "Side", "Status", "Entry", "Current", "Stake", "PnL", "Link")
+        self.paper_table = ttk.Treeview(paper_table_card, columns=cols, show="headings", selectmode="browse")
+        for col in cols:
+            self.paper_table.heading(col, text=col)
+            if col == "Location":
+                w = 260
+            elif col in ("Bet",):
+                w = 170
+            elif col in ("Entry", "Current", "Stake", "PnL", "Date", "Side", "Status"):
+                w = 90
+            elif col == "Link":
+                w = 90
+            else:
+                w = 100
+            self.paper_table.column(col, width=w, anchor="center" if col in ("Side", "Status", "Entry", "Current", "Stake", "PnL", "Link") else "w")
+        self.paper_table.tag_configure("p_even", background="#ffffff")
+        self.paper_table.tag_configure("p_odd", background="#f7faff")
+        self.paper_table.tag_configure("p_link_hover", foreground="#5a4fcf")
+        self.paper_table.bind("<Double-1>", self._open_selected_paper_link)
+        self.paper_table.bind("<Motion>", self._on_paper_table_motion)
+        self.paper_table.bind("<Leave>", self._on_paper_table_leave)
+        self.paper_table.bind("<MouseWheel>", self._on_paper_mousewheel)
+        self.paper_table.bind("<<TreeviewSelect>>", self._on_paper_select)
+        self.paper_table.pack(fill="both", expand=True)
+        self.paper_row_urls: Dict[str, str] = {}
+        self._paper_hover_item_id: Optional[str] = None
+        self.paper_visible_indices: List[int] = []
+        self.paper_open_only_var = tk.BooleanVar(value=False)
+        self.paper_notes_var = tk.StringVar(value="")
+        self.paper_tags_var = tk.StringVar(value="")
+
+        notes_card = ttk.Frame(paper_tab, style="Card.TFrame", padding=10)
+        notes_card.pack(fill="x", pady=(8, 0))
+        ttk.Checkbutton(notes_card, text="Show open positions only", variable=self.paper_open_only_var, command=self._render_paper_orders).pack(side="left")
+        ttk.Label(notes_card, text="Notes", style="Status.TLabel").pack(side="left", padx=(10, 4))
+        ttk.Entry(notes_card, textvariable=self.paper_notes_var, width=24).pack(side="left")
+        ttk.Label(notes_card, text="Tags", style="Status.TLabel").pack(side="left", padx=(10, 4))
+        ttk.Entry(notes_card, textvariable=self.paper_tags_var, width=18).pack(side="left")
+        ttk.Button(notes_card, text="Save Meta", command=self._save_selected_meta).pack(side="left", padx=(8, 0))
+        self._render_paper_orders()
+        if self.paper_orders:
+            self.paper_status_var.set(f"Loaded {len(self.paper_orders)} saved paper orders.")
+
+    def _create_simulated_orders(self) -> None:
+        if not self.last_loaded_rows:
+            self.paper_status_var.set("Load recommendations first.")
+            return
+        try:
+            stake = float(self.paper_stake_var.get().strip())
+        except ValueError:
+            self.paper_status_var.set("Stake must be a number.")
+            return
+        if stake <= 0:
+            self.paper_status_var.set("Stake must be > 0.")
+            return
+        realized = sum(float(o.get("realized_pnl", 0.0)) for o in self.paper_orders)
+        if realized <= -abs(self.max_daily_loss):
+            self.paper_status_var.set("Max daily loss reached. New orders blocked by risk control.")
+            return
+        existing_keys = {(o["location"], o["date"]) for o in self.paper_orders}
+        created = 0
+        open_per_location: Dict[str, int] = {}
+        for o in self.paper_orders:
+            if o.get("status") != "CLOSED":
+                open_per_location[o.get("location", "")] = open_per_location.get(o.get("location", ""), 0) + 1
+        for row in self.last_loaded_rows:
+            side = row.get("_selected_side")
+            entry_price = row.get("_selected_entry_side_price")
+            market_slug = row.get("_selected_market_slug")
+            if side not in ("YES", "NO") or not isinstance(entry_price, (float, int)) or not market_slug:
+                continue
+            key = (row.get("Location", ""), row.get("Date", ""))
+            if key in existing_keys:
+                continue
+            if self.skip_low_liquidity and float(row.get("_volume_num", 0.0)) < self.min_liquidity_for_order:
+                continue
+            loc = row.get("Location", "")
+            if open_per_location.get(loc, 0) >= self.max_open_per_location:
+                continue
+            entry_price_f = float(entry_price)
+            if entry_price_f <= 0:
+                continue
+            shares = stake / entry_price_f
+            self.paper_orders.append(
+                {
+                    "location": row.get("Location", "-"),
+                    "date": row.get("Date", "-"),
+                    "bet": row.get("Bet", "-"),
+                    "side": side,
+                    "entry": entry_price_f,
+                    "current": entry_price_f,
+                    "stake": stake,
+                    "shares": shares,
+                    "pnl": 0.0,
+                    "realized_pnl": 0.0,
+                    "status": "OPEN",
+                    "market_slug": market_slug,
+                    "url": row.get("Polymarket URL", "-"),
+                }
+            )
+            created += 1
+            open_per_location[loc] = open_per_location.get(loc, 0) + 1
+        self._render_paper_orders()
+        self.paper_status_var.set(f"Created {created} simulated orders.")
+        self._save_settings()
+
+    def _refresh_paper_pnl(self) -> None:
+        if not self.paper_orders:
+            self.paper_status_var.set("No paper orders to refresh.")
+            return
+        slug_to_yes: Dict[str, float] = {}
+        for market in self.last_loaded_markets:
+            slug = market.get("slug")
+            yp = extract_yes_probability(market)
+            if slug and yp is not None:
+                slug_to_yes[slug] = yp
+        updated = 0
+        for o in self.paper_orders:
+            if o.get("status") == "CLOSED":
+                continue
+            yp = slug_to_yes.get(o["market_slug"])
+            if yp is None:
+                continue
+            side_price = yp if o["side"] == "YES" else (1.0 - yp)
+            o["current"] = side_price
+            o["pnl"] = (o["shares"] * side_price) - o["stake"]
+            updated += 1
+        self._render_paper_orders()
+        total_pnl = sum(float(o["pnl"]) for o in self.paper_orders if o.get("status") == "OPEN")
+        self.paper_status_var.set(f"Updated {updated} orders. Total PnL: ${total_pnl:+.2f}")
+        self._save_settings()
+
+    def _clear_paper_orders(self) -> None:
+        self.paper_orders = []
+        self._render_paper_orders()
+        self.paper_status_var.set("Paper orders cleared.")
+        self._save_settings()
+
+    def _close_selected_paper_order(self) -> None:
+        selected = self.paper_table.selection()
+        if not selected:
+            self.paper_status_var.set("Select a paper order first.")
+            return
+        idx = self._selected_paper_order_index(selected[0])
+        if idx < 0 or idx >= len(self.paper_orders):
+            return
+        order = self.paper_orders[idx]
+        if order.get("status") == "CLOSED":
+            self.paper_status_var.set("Order is already closed.")
+            return
+        order["status"] = "CLOSED"
+        order["realized_pnl"] = float(order.get("pnl", 0.0))
+        self._render_paper_orders()
+        self.paper_status_var.set(f"Closed order. Realized: ${order['realized_pnl']:+.2f}")
+        self._save_settings()
+
+    def _delete_selected_paper_order(self) -> None:
+        selected = self.paper_table.selection()
+        if not selected:
+            self.paper_status_var.set("Select a paper order first.")
+            return
+        idx = self._selected_paper_order_index(selected[0])
+        if idx < 0 or idx >= len(self.paper_orders):
+            return
+        self.paper_orders.pop(idx)
+        self._render_paper_orders()
+        self.paper_status_var.set("Deleted selected order.")
+        self._save_settings()
+
+    def _partial_close_selected_order(self) -> None:
+        selected = self.paper_table.selection()
+        if not selected:
+            self.paper_status_var.set("Select a paper order first.")
+            return
+        idx = self._selected_paper_order_index(selected[0])
+        if idx < 0 or idx >= len(self.paper_orders):
+            return
+        order = self.paper_orders[idx]
+        if order.get("status") == "CLOSED":
+            self.paper_status_var.set("Order is already closed.")
+            return
+        try:
+            pct = float(self.partial_close_var.get().strip())
+        except ValueError:
+            self.paper_status_var.set("Partial % must be a number.")
+            return
+        if pct <= 0 or pct > 100:
+            self.paper_status_var.set("Partial % must be in (0, 100].")
+            return
+        frac = pct / 100.0
+        close_shares = float(order.get("shares", 0.0)) * frac
+        if close_shares <= 0:
+            return
+        current = float(order.get("current", order.get("entry", 0.0)))
+        entry = float(order.get("entry", 0.0))
+        close_value = close_shares * current
+        close_cost = close_shares * entry
+        realized_delta = close_value - close_cost
+        order["shares"] = max(0.0, float(order.get("shares", 0.0)) - close_shares)
+        order["stake"] = max(0.0, float(order.get("stake", 0.0)) - close_cost)
+        order["realized_pnl"] = float(order.get("realized_pnl", 0.0)) + realized_delta
+        if order["shares"] <= 1e-8:
+            order["status"] = "CLOSED"
+            order["shares"] = 0.0
+            order["stake"] = 0.0
+            order["pnl"] = 0.0
+        else:
+            order["pnl"] = (order["shares"] * current) - order["stake"]
+        self._render_paper_orders()
+        self.paper_status_var.set(f"Partially closed {pct:.0f}% | Realized ${realized_delta:+.2f}")
+        self._save_settings()
+
+    def _close_winning_orders(self) -> None:
+        closed = 0
+        for order in self.paper_orders:
+            if order.get("status") == "OPEN" and float(order.get("pnl", 0.0)) > 0:
+                order["status"] = "CLOSED"
+                order["realized_pnl"] = float(order.get("pnl", 0.0))
+                closed += 1
+        self._render_paper_orders()
+        self.paper_status_var.set(f"Closed {closed} winning orders.")
+        self._save_settings()
+
+    def _close_losing_orders(self) -> None:
+        closed = 0
+        for order in self.paper_orders:
+            if order.get("status") == "OPEN" and float(order.get("pnl", 0.0)) < 0:
+                order["status"] = "CLOSED"
+                order["realized_pnl"] = float(order.get("pnl", 0.0))
+                closed += 1
+        self._render_paper_orders()
+        self.paper_status_var.set(f"Closed {closed} losing orders.")
+        self._save_settings()
+
+    def _render_paper_orders(self) -> None:
+        for item in self.paper_table.get_children():
+            self.paper_table.delete(item)
+        self.paper_row_urls.clear()
+        self.paper_visible_indices = []
+        for idx, o in enumerate(self.paper_orders):
+            if self.paper_open_only_var.get() and o.get("status") == "CLOSED":
+                continue
+            tag = "p_even" if idx % 2 == 0 else "p_odd"
+            values = (
+                o["location"],
+                o["date"],
+                o["bet"],
+                o["side"],
+                o.get("status", "OPEN"),
+                f"{o['entry']:.3f}",
+                f"{o['current']:.3f}",
+                f"${o['stake']:.2f}",
+                f"${(o.get('realized_pnl') if o.get('status') == 'CLOSED' else o['pnl']):+.2f}",
+                "View here",
+            )
+            item_id = self.paper_table.insert("", "end", values=values, tags=(tag,))
+            self.paper_row_urls[item_id] = o["url"]
+            self.paper_visible_indices.append(idx)
+        self._update_paper_summary()
+
+    def _selected_paper_order_index(self, item_id: str) -> int:
+        visible_idx = self.paper_table.index(item_id)
+        if visible_idx < 0 or visible_idx >= len(self.paper_visible_indices):
+            return -1
+        return self.paper_visible_indices[visible_idx]
+
+    def _on_paper_select(self, _event: tk.Event) -> None:
+        selected = self.paper_table.selection()
+        if not selected:
+            return
+        idx = self._selected_paper_order_index(selected[0])
+        if idx < 0 or idx >= len(self.paper_orders):
+            return
+        order = self.paper_orders[idx]
+        self.paper_notes_var.set(str(order.get("notes", "")))
+        self.paper_tags_var.set(str(order.get("tags", "")))
+
+    def _save_selected_meta(self) -> None:
+        selected = self.paper_table.selection()
+        if not selected:
+            self.paper_status_var.set("Select a paper order first.")
+            return
+        idx = self._selected_paper_order_index(selected[0])
+        if idx < 0 or idx >= len(self.paper_orders):
+            return
+        self.paper_orders[idx]["notes"] = self.paper_notes_var.get().strip()
+        self.paper_orders[idx]["tags"] = self.paper_tags_var.get().strip()
+        self.paper_status_var.set("Saved notes/tags for selected order.")
+        self._save_settings()
+
+    def _update_paper_summary(self) -> None:
+        if not self.paper_orders:
+            self.paper_summary_var.set("Orders: 0 | Stake: $0.00 | Value: $0.00 | Unrealized PnL: $0.00 | Realized PnL: $0.00")
+            self.paper_breakdown_var.set("Best: - | Worst: - | Top country: -")
+            return
+        total_stake = sum(float(o.get("stake", 0.0)) for o in self.paper_orders)
+        open_orders = [o for o in self.paper_orders if o.get("status") != "CLOSED"]
+        total_value = sum(float(o.get("shares", 0.0)) * float(o.get("current", 0.0)) for o in open_orders)
+        unrealized = sum(float(o.get("pnl", 0.0)) for o in open_orders)
+        realized = sum(float(o.get("realized_pnl", 0.0)) for o in self.paper_orders if o.get("status") == "CLOSED")
+        self.paper_summary_var.set(
+            f"Orders: {len(self.paper_orders)} ({len(open_orders)} open) | Stake: ${total_stake:.2f} | "
+            f"Value: ${total_value:.2f} | Unrealized PnL: ${unrealized:+.2f} | Realized PnL: ${realized:+.2f}"
+        )
+        best = max(self.paper_orders, key=lambda x: float(x.get("realized_pnl", x.get("pnl", 0.0))), default=None)
+        worst = min(self.paper_orders, key=lambda x: float(x.get("realized_pnl", x.get("pnl", 0.0))), default=None)
+        country_totals: Dict[str, float] = {}
+        for o in self.paper_orders:
+            loc = str(o.get("location", ""))
+            country = loc.split(",")[-1].strip() if "," in loc else "Unknown"
+            country_totals[country] = country_totals.get(country, 0.0) + float(o.get("realized_pnl", o.get("pnl", 0.0)))
+        top_country = max(country_totals.items(), key=lambda kv: kv[1])[0] if country_totals else "-"
+        best_txt = f"{best.get('location','-')} {float(best.get('realized_pnl', best.get('pnl',0.0))):+.2f}" if best else "-"
+        worst_txt = f"{worst.get('location','-')} {float(worst.get('realized_pnl', worst.get('pnl',0.0))):+.2f}" if worst else "-"
+        self.paper_breakdown_var.set(f"Best: {best_txt} | Worst: {worst_txt} | Top country: {top_country}")
+
+    def _open_selected_paper_link(self, event: tk.Event) -> None:
+        selected = self.paper_table.selection()
+        if not selected:
+            return
+        try:
+            link_index = self.paper_table["columns"].index("Link")
+        except ValueError:
+            return
+        clicked_col = self.paper_table.identify_column(event.x)
+        if clicked_col != f"#{link_index + 1}":
+            return
+        url = self.paper_row_urls.get(selected[0], "")
+        if isinstance(url, str) and url.startswith("http"):
+            webbrowser.open(url)
+
+    def _on_paper_table_motion(self, event: tk.Event) -> None:
+        try:
+            link_index = self.paper_table["columns"].index("Link")
+        except ValueError:
+            return
+        item_id = self.paper_table.identify_row(event.y)
+        col = self.paper_table.identify_column(event.x)
+        is_link_cell = bool(item_id) and col == f"#{link_index + 1}"
+        if is_link_cell:
+            self.paper_table.configure(cursor="hand2")
+            if self._paper_hover_item_id != item_id:
+                self._clear_paper_hover_state()
+                current_tags = self.paper_table.item(item_id, "tags")
+                self.paper_table.item(item_id, tags=tuple(current_tags) + ("p_link_hover",))
+                self._paper_hover_item_id = item_id
+        else:
+            self.paper_table.configure(cursor="")
+            self._clear_paper_hover_state()
+
+    def _on_paper_table_leave(self, _event: tk.Event) -> None:
+        self.paper_table.configure(cursor="")
+        self._clear_paper_hover_state()
+
+    def _clear_paper_hover_state(self) -> None:
+        if self._paper_hover_item_id:
+            tags = tuple(t for t in self.paper_table.item(self._paper_hover_item_id, "tags") if t != "p_link_hover")
+            self.paper_table.item(self._paper_hover_item_id, tags=tags)
+            self._paper_hover_item_id = None
+
+    def _set_progress(self, percent: int, message: str) -> None:
+        pct = max(0, min(100, int(percent)))
+        self.progress.configure(value=pct)
+        self.status_var.set(message)
+
+    def _on_paper_mousewheel(self, event: tk.Event) -> None:
+        delta = int(-event.delta / 120) if event.delta else 0
+        if delta != 0:
+            self.paper_table.yview_scroll(delta, "units")
+
+    def _on_recommendation_select(self, _event: tk.Event) -> None:
+        selected = self.table.selection()
+        if not selected:
+            return
+        idx = self.table.index(selected[0])
+        if idx < 0 or idx >= len(self.displayed_rows):
+            return
+        row = self.displayed_rows[idx]
+        text = row.get("_explain", "No explanation available.")
+        self.explain_text.configure(state="normal")
+        self.explain_text.delete("1.0", "end")
+        self.explain_text.insert("1.0", text)
+        self.explain_text.configure(state="disabled")
+
+    def _build_backtesting_tab(self, backtest_tab: ttk.Frame) -> None:
+        controls = ttk.Frame(backtest_tab, style="Card.TFrame", padding=10)
+        controls.pack(fill="x", pady=(0, 8))
+        self.bt_start_var = tk.StringVar(value=(datetime.now(UTC).date() - timedelta(days=3)).isoformat())
+        self.bt_end_var = tk.StringVar(value=datetime.now(UTC).date().isoformat())
+        ttk.Label(controls, text="Start", style="Status.TLabel").pack(side="left")
+        ttk.Entry(controls, textvariable=self.bt_start_var, width=12).pack(side="left", padx=(6, 8))
+        ttk.Label(controls, text="End", style="Status.TLabel").pack(side="left")
+        ttk.Entry(controls, textvariable=self.bt_end_var, width=12).pack(side="left", padx=(6, 8))
+        ttk.Button(controls, text="Run Backtest", command=self._run_backtest).pack(side="left")
+        self.bt_status_var = tk.StringVar(value="No backtest run yet.")
+        ttk.Label(controls, textvariable=self.bt_status_var, style="Status.TLabel").pack(side="left", padx=(12, 0))
+        self.bt_text = tk.Text(backtest_tab, height=16, wrap="word")
+        self.bt_text.pack(fill="both", expand=True)
+        self.bt_text.insert("1.0", "Backtest summary will appear here.")
+        self.bt_text.configure(state="disabled")
+
+    def _run_backtest(self) -> None:
+        try:
+            d0 = datetime.strptime(self.bt_start_var.get().strip(), "%Y-%m-%d").date()
+            d1 = datetime.strptime(self.bt_end_var.get().strip(), "%Y-%m-%d").date()
+        except ValueError:
+            self.bt_status_var.set("Invalid date range.")
+            return
+        if d1 < d0:
+            self.bt_status_var.set("End date must be >= start date.")
+            return
+        days = (d1 - d0).days + 1
+        self.bt_status_var.set(f"Running backtest for {days} days...")
+        self.root.after(10, lambda: self._run_backtest_worker(d0, d1))
+
+    def _run_backtest_worker(self, d0: date, d1: date) -> None:
+        equity = 1000.0
+        peak = equity
+        wins = 0
+        trades = 0
+        daily_equity: List[float] = [equity]
+        day = d0
+        lines: List[str] = []
+        while day <= d1:
+            markets = fetch_temperature_markets_for_date(day, top_events=None, progress=None)
+            rows = build_rows(markets, progress=None)
+            rows = self._apply_recommendation_filters(rows)
+            day_pnl = 0.0
+            for r in rows:
+                side = r.get("_selected_side")
+                price = r.get("_selected_entry_side_price")
+                conf = float(r.get("_confidence", 50.0)) / 100.0
+                if side not in ("YES", "NO") or not isinstance(price, (float, int)) or price <= 0:
+                    continue
+                stake = 10.0
+                # Expected-value proxy outcome for backtest baseline.
+                ev = (conf * (stake / float(price) - stake)) + ((1 - conf) * (-stake))
+                day_pnl += ev
+                trades += 1
+                if ev > 0:
+                    wins += 1
+            equity += day_pnl
+            peak = max(peak, equity)
+            daily_equity.append(equity)
+            lines.append(f"{day.isoformat()}: trades={trades}, day EV PnL={day_pnl:+.2f}, equity={equity:.2f}")
+            day += timedelta(days=1)
+        roi = ((equity - 1000.0) / 1000.0) * 100.0
+        max_drawdown = 0.0
+        running_peak = daily_equity[0]
+        for v in daily_equity:
+            running_peak = max(running_peak, v)
+            dd = (running_peak - v) / running_peak if running_peak > 0 else 0.0
+            max_drawdown = max(max_drawdown, dd)
+        win_rate = (wins / trades * 100.0) if trades > 0 else 0.0
+        summary = (
+            f"Backtest {d0.isoformat()} -> {d1.isoformat()}\n"
+            f"Trades: {trades}\n"
+            f"ROI: {roi:+.2f}%\n"
+            f"Win rate (EV>0 proxy): {win_rate:.1f}%\n"
+            f"Max drawdown: {max_drawdown*100:.2f}%\n\n"
+            "Daily log:\n" + "\n".join(lines[:200])
+        )
+        self.bt_text.configure(state="normal")
+        self.bt_text.delete("1.0", "end")
+        self.bt_text.insert("1.0", summary)
+        self.bt_text.configure(state="disabled")
+        self.bt_status_var.set("Backtest complete.")
+
+    def _schedule_auto_refresh(self) -> None:
+        if self.auto_refresh_job:
+            self.root.after_cancel(self.auto_refresh_job)
+            self.auto_refresh_job = None
+        if not self.auto_refresh_enabled:
+            return
+        ms = max(1, int(self.auto_refresh_minutes)) * 60 * 1000
+        self.auto_refresh_job = self.root.after(ms, self._auto_refresh_tick)
+
+    def _auto_refresh_tick(self) -> None:
+        before = {r.get("Location", ""): r.get("Bet", "") for r in getattr(self, "last_loaded_rows", [])}
+        self.refresh_data()
+        self.root.after(2500, lambda: self._report_auto_refresh_changes(before))
+        self._schedule_auto_refresh()
+
+    def _report_auto_refresh_changes(self, before: Dict[str, str]) -> None:
+        after = {r.get("Location", ""): r.get("Bet", "") for r in getattr(self, "last_loaded_rows", [])}
+        changed = sum(1 for k, v in after.items() if before.get(k) and before.get(k) != v)
+        if changed > 0:
+            self.status_var.set(f"Auto-refresh: {changed} recommendation(s) changed.")
+
 
     def _on_table_motion(self, event: tk.Event) -> None:
         try:
@@ -799,11 +1464,60 @@ class ArbitratorApp:
     def _apply_theme(self) -> None:
         c = self.colors
         self.root.configure(bg=c["app_bg"])
+        self.root.option_add("*Background", c["card_bg"])
+        self.root.option_add("*Foreground", c["status_fg"])
         self.style.configure("App.TFrame", background=c["app_bg"])
         self.style.configure("Card.TFrame", background=c["card_bg"], relief="flat")
+        self.style.configure("TNotebook", background=c["app_bg"], borderwidth=0, tabmargins=[0, 0, 0, 0])
+        self.style.configure(
+            "TNotebook.Tab",
+            background=c["card_bg"],
+            foreground=c["sub_fg"],
+            padding=(12, 6),
+            borderwidth=0,
+        )
+        self.style.map(
+            "TNotebook.Tab",
+            background=[("selected", c["heading_bg"])],
+            foreground=[("selected", c["title_fg"])],
+        )
         self.style.configure("Title.TLabel", background=c["app_bg"], foreground=c["title_fg"], font=("Segoe UI Semibold", 15))
         self.style.configure("Sub.TLabel", background=c["app_bg"], foreground=c["sub_fg"], font=("Segoe UI", 9))
         self.style.configure("Status.TLabel", background=c["card_bg"], foreground=c["status_fg"], font=("Segoe UI", 9))
+        self.style.configure("TLabel", background=c["card_bg"], foreground=c["status_fg"])
+        self.style.configure("TCheckbutton", background=c["card_bg"], foreground=c["status_fg"])
+        self.style.map(
+            "TCheckbutton",
+            background=[("active", c["card_bg"])],
+            foreground=[("active", c["status_fg"])],
+        )
+        self.style.configure(
+            "TCombobox",
+            fieldbackground=c["entry_bg"],
+            background=c["entry_bg"],
+            foreground=c["entry_fg"],
+            arrowcolor=c["sub_fg"],
+            borderwidth=0,
+        )
+        self.style.map(
+            "TCombobox",
+            fieldbackground=[("readonly", c["entry_bg"])],
+            foreground=[("readonly", c["entry_fg"])],
+            background=[("readonly", c["entry_bg"])],
+        )
+        self.style.configure(
+            "TButton",
+            background=c["btn_secondary_bg"],
+            foreground=c["btn_secondary_fg"],
+            borderwidth=0,
+            focusthickness=0,
+            padding=(10, 7),
+        )
+        self.style.map(
+            "TButton",
+            background=[("active", c["btn_secondary_bg"]), ("pressed", c["btn_secondary_bg"])],
+            foreground=[("active", c["btn_secondary_fg"]), ("pressed", c["btn_secondary_fg"])],
+        )
         self.style.configure("TEntry", fieldbackground=c["entry_bg"], foreground=c["entry_fg"])
         self.style.configure("Treeview", background=c["tree_bg"], foreground=c["tree_fg"], fieldbackground=c["tree_bg"])
         self.style.configure(
@@ -842,6 +1556,28 @@ class ArbitratorApp:
         self.table.tag_configure("even", background=c["row_even"])
         self.table.tag_configure("odd", background=c["row_odd"])
         self.table.tag_configure("link_hover", foreground=c["link"])
+        if hasattr(self, "paper_table"):
+            self.paper_table.tag_configure("p_even", background=c["row_even"])
+            self.paper_table.tag_configure("p_odd", background=c["row_odd"])
+            self.paper_table.tag_configure("p_link_hover", foreground=c["link"])
+        if hasattr(self, "explain_text"):
+            self.explain_text.configure(
+                bg=c["entry_bg"],
+                fg=c["entry_fg"],
+                insertbackground=c["entry_fg"],
+                selectbackground=c["link"],
+                selectforeground=c["card_bg"],
+                highlightthickness=0,
+            )
+        if hasattr(self, "bt_text"):
+            self.bt_text.configure(
+                bg=c["entry_bg"],
+                fg=c["entry_fg"],
+                insertbackground=c["entry_fg"],
+                selectbackground=c["link"],
+                selectforeground=c["card_bg"],
+                highlightthickness=0,
+            )
         self.settings_btn.configure(
             bg=c["app_bg"],
             activebackground=c["app_bg"],
@@ -902,20 +1638,42 @@ class ArbitratorApp:
         compact_rows_var = tk.BooleanVar(value=self.compact_rows)
         single_click_var = tk.BooleanVar(value=self.open_link_single_click)
         detailed_status_var = tk.BooleanVar(value=self.show_detailed_status)
+        auto_refresh_var = tk.BooleanVar(value=self.auto_refresh_enabled)
+        auto_refresh_min_var = tk.StringVar(value=str(self.auto_refresh_minutes))
+        max_daily_loss_var = tk.StringVar(value=str(self.max_daily_loss))
+        max_open_var = tk.StringVar(value=str(self.max_open_per_location))
+        skip_low_liq_var = tk.BooleanVar(value=self.skip_low_liquidity)
+        min_liq_var = tk.StringVar(value=str(self.min_liquidity_for_order))
 
         self._build_toggle(card, "Dark mode", dark_mode_var)
         self._build_toggle(card, "Compact table rows", compact_rows_var)
         self._build_toggle(card, "Open links on single click", single_click_var)
         self._build_toggle(card, "Show detailed loading status", detailed_status_var)
+        self._build_toggle(card, "Auto-refresh enabled", auto_refresh_var)
+        self._build_toggle(card, "Skip low liquidity orders", skip_low_liq_var)
+        self._build_setting_entry(card, "Auto-refresh minutes", auto_refresh_min_var)
+        self._build_setting_entry(card, "Max daily loss ($)", max_daily_loss_var)
+        self._build_setting_entry(card, "Max open per location", max_open_var)
+        self._build_setting_entry(card, "Min liquidity for order", min_liq_var)
 
         def apply_and_close() -> None:
             self.theme_mode = "dark" if dark_mode_var.get() else "light"
             self.compact_rows = bool(compact_rows_var.get())
             self.open_link_single_click = bool(single_click_var.get())
             self.show_detailed_status = bool(detailed_status_var.get())
+            self.auto_refresh_enabled = bool(auto_refresh_var.get())
+            self.skip_low_liquidity = bool(skip_low_liq_var.get())
+            try:
+                self.auto_refresh_minutes = max(1, int(float(auto_refresh_min_var.get().strip() or "5")))
+                self.max_daily_loss = max(1.0, float(max_daily_loss_var.get().strip() or "50"))
+                self.max_open_per_location = max(1, int(float(max_open_var.get().strip() or "1")))
+                self.min_liquidity_for_order = max(0.0, float(min_liq_var.get().strip() or "1000"))
+            except ValueError:
+                self.paper_status_var.set("Invalid numeric setting. Keeping previous values.")
             self.colors = self._get_theme_colors(self.theme_mode)
             self._apply_theme()
             self._apply_preferences()
+            self._schedule_auto_refresh()
             self._save_settings()
             win.destroy()
 
@@ -961,6 +1719,12 @@ class ArbitratorApp:
         sync_toggle()
         toggle.pack(side="right")
 
+    def _build_setting_entry(self, parent: ttk.Frame, label: str, value_var: tk.StringVar) -> None:
+        row = ttk.Frame(parent, style="SettingsCard.TFrame")
+        row.pack(fill="x", pady=4)
+        ttk.Label(row, text=label, style="Status.TLabel").pack(side="left")
+        ttk.Entry(row, textvariable=value_var, width=10).pack(side="right")
+
     def _create_app_icon(self) -> tk.PhotoImage:
         # Simple 16x16 icon: dark tile with a purple "P".
         img = tk.PhotoImage(width=16, height=16)
@@ -995,6 +1759,19 @@ class ArbitratorApp:
             "compact_rows": self.compact_rows,
             "open_link_single_click": self.open_link_single_click,
             "show_detailed_status": self.show_detailed_status,
+            "auto_refresh_enabled": self.auto_refresh_enabled,
+            "auto_refresh_minutes": self.auto_refresh_minutes,
+            "min_volume_filter": self.min_volume_filter,
+            "min_edge_filter": self.min_edge_filter,
+            "country_filter": self.country_filter,
+            "sort_by": self.sort_by,
+            "only_strong_signals": self.only_strong_signals,
+            "max_daily_loss": self.max_daily_loss,
+            "max_open_per_location": self.max_open_per_location,
+            "skip_low_liquidity": self.skip_low_liquidity,
+            "min_liquidity_for_order": self.min_liquidity_for_order,
+            "paper_default_stake": self.paper_stake_var.get() if hasattr(self, "paper_stake_var") else "10",
+            "paper_orders": self.paper_orders if hasattr(self, "paper_orders") else [],
         }
         try:
             with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
