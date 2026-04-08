@@ -13,6 +13,11 @@ It fetches all temperature contracts for a selected day, merges markets by place
 - Opens event links directly from the app (`View here`).
 - Includes light/dark mode, theme persistence, and settings toggles.
 
+## Limitations
+
+- No support for autotrading yet.
+- Information may be incorrect, this is NOT financial advice.
+
 ## Requirements
 
 - Python 3.10+ (tested on Windows 11)
